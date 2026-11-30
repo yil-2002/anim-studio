@@ -460,8 +460,6 @@ async def run(cfg: Config) -> int:
             stage("state_load")
             checkpoints, remote_pairs = await state.load()
             pairs = remote_pairs or cfg.pairs
-            if not pairs:
-                raise ConfigError("no_channels")
 
             stage("telegram_connect")
             client = TelegramClient(StringSession(cfg.session), cfg.api_id, cfg.api_hash)
@@ -469,8 +467,12 @@ async def run(cfg: Config) -> int:
             try:
                 if not await client.is_user_authorized():
                     raise ConfigError("session_not_authorized")
-                # Fill the entity cache so bare -100... IDs resolve ("me" resolves to Saved Messages).
+                if not pairs:
+                    # Nothing to do is not a failure; the session/secrets were still verified above.
+                    report("No channels configured (add a pair via the bot menu) — session OK, nothing to sync")
+                    return 0
                 stage("get_dialogs")
+                # Fill the entity cache so bare -100... IDs resolve ("me" resolves to Saved Messages).
                 await client.get_dialogs()
                 fast = FastTelethon(client)
 
