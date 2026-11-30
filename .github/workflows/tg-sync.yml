@@ -6,6 +6,11 @@ on:
   repository_dispatch:
     types: [tg_sync]
   workflow_dispatch:
+    inputs:
+      recover_oversize:
+        description: "Re-send oversized videos skipped by earlier runs"
+        type: boolean
+        default: false
 
 concurrency:
   group: tg-sync
@@ -27,6 +32,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null)
+
       - name: Install dependencies
         run: pip install --quiet --disable-pip-version-check -r requirements.txt
 
@@ -39,4 +47,5 @@ jobs:
           SYNC_MAP: ${{ secrets.SYNC_MAP }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          RECOVER_OVERSIZE: ${{ inputs.recover_oversize }}
         run: python sync.py

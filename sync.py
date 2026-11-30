@@ -48,6 +48,9 @@ HTTP_TIMEOUT = 30.0
 # Telegram upload limit in 512 KB parts: 2 GB (4000) normally, 4 GB (8000) with Premium.
 MAX_PARTS = 4000
 MAX_PARTS_PREMIUM = 8000
+# One-off recovery (workflow input): re-check this many latest already-checkpointed posts for oversized videos.
+RECOVER_POSTS = 10
+AUDIO_KBPS = 128
 
 
 _OUT = sys.stdout
@@ -136,6 +139,7 @@ class Config:
     pairs: list[Pair]  # SYNC_MAP fallback; the Worker's list takes priority
     worker_url: str
     secret: str
+    recover: bool = False
 
 
 def load_config() -> Config:
@@ -159,6 +163,7 @@ def load_config() -> Config:
         pairs=pairs,
         worker_url=normalize_worker_url(os.environ["WORKER_URL"]),
         secret=os.environ["INTERNAL_API_SECRET"],
+        recover=os.environ.get("RECOVER_OVERSIZE", "").lower() == "true",
     )
 
 
@@ -283,6 +288,67 @@ def exceeds_upload_limit(unit: Unit, max_parts: int) -> bool:
     return False
 
 
+def video_attr(doc: types.Document) -> types.DocumentAttributeVideo | None:
+    return next((a for a in doc.attributes if isinstance(a, types.DocumentAttributeVideo)), None)
+
+
+def shrinkable(unit: Unit, max_parts: int) -> bool:
+    """Every oversized file in the unit is a video (can be re-encoded below the limit)."""
+    for msg in unit.messages:
+        media = msg.media
+        if isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document):
+            doc = media.document
+            if -(-document_size(doc) // CHUNK_SIZE) > max_parts and video_attr(doc) is None:
+                return False
+    return True
+
+
+async def _run_quiet(*args: str) -> tuple[int, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+    )
+    out, _ = await proc.communicate()
+    return proc.returncode or 0, out
+
+
+async def media_duration(path: str, fallback: float) -> float:
+    code, out = await _run_quiet(
+        "ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path
+    )
+    try:
+        value = float(out.strip()) if code == 0 else 0.0
+    except ValueError:
+        value = 0.0
+    return value if value > 0 else fallback
+
+
+async def shrink_video(src: str, workdir: str, duration: float, limit_bytes: int) -> str:
+    """Re-encode ``src`` (H.264/AAC, single pass, bitrate fitted to the limit). Returns the new path."""
+    duration = await media_duration(src, duration)
+    if duration <= 0:
+        raise RuntimeError("unknown duration")
+    budget = limit_bytes * 0.9
+    for _ in range(3):
+        video_kbps = max(150, int(budget * 8 / duration / 1000) - AUDIO_KBPS)
+        height = 1080 if video_kbps >= 3500 else 720 if video_kbps >= 1500 else 480
+        dst = os.path.join(workdir, uuid.uuid4().hex + ".mp4")
+        code, _ = await _run_quiet(
+            "ffmpeg", "-nostdin", "-v", "quiet", "-y", "-i", src,
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", f"scale=-2:'min({height},ih)'",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-b:v", f"{video_kbps}k", "-maxrate", f"{int(video_kbps * 1.3)}k", "-bufsize", f"{video_kbps * 2}k",
+            "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k",
+            "-movflags", "+faststart", dst,
+        )
+        if code == 0 and 0 < os.path.getsize(dst) <= limit_bytes:
+            return dst
+        if os.path.exists(dst):
+            os.remove(dst)
+        budget *= 0.8
+    raise RuntimeError("transcode failed")
+
+
 def streaming_attributes(attrs: list[types.TypeDocumentAttribute]) -> list[types.TypeDocumentAttribute]:
     out: list[types.TypeDocumentAttribute] = []
     for attr in attrs:
@@ -358,9 +424,17 @@ class Sender:
         doc = media.document
         thumb_file = await flood_retry(lambda: self.client.upload_file(thumb, file_name="thumb.jpg")) if thumb else None
         attrs = list(doc.attributes)
+        transcoded = path.endswith(".mp4") and video_attr(doc) is not None
+        if transcoded:  # new resolution — let Telegram read w/h from the file; keep duration
+            attrs = [
+                types.DocumentAttributeVideo(duration=a.duration, w=0, h=0, supports_streaming=True)
+                if isinstance(a, types.DocumentAttributeVideo)
+                else a
+                for a in attrs
+            ]
         return types.InputMediaUploadedDocument(
             file=uploaded,
-            mime_type=doc.mime_type or "application/octet-stream",
+            mime_type="video/mp4" if transcoded else (doc.mime_type or "application/octet-stream"),
             attributes=streaming_attributes(attrs),
             thumb=thumb_file,
             force_file=is_plain_file(attrs) or None,
@@ -412,7 +486,9 @@ class ChannelResult:
     synced: int = 0
     skipped: int = 0
     relayed: int = 0  # too big to re-upload → forwarded without author
-    dropped: int = 0  # too big and the source forbids forwarding → skipped
+    dropped: int = 0  # too big, not a video, and the source forbids forwarding → skipped
+    shrunk: int = 0  # too big video re-encoded below the limit
+    recovered: int = 0  # oversized posts found again by the one-off recovery scan
     error: str | None = None
 
 
@@ -425,12 +501,22 @@ async def sync_channel(
     target_id: Target,
     last_id: int | None,
     max_parts: int = MAX_PARTS,
+    recover: bool = False,
 ) -> ChannelResult:
     result = ChannelResult()
     source = await client.get_input_entity(source_id)
     target = await client.get_input_entity(target_id)
     messages = await fetch_new(client, source, last_id)
     units, result.skipped = group_units(messages)
+    if recover and last_id is not None:
+        # Oversized posts dropped by earlier runs: they were never sent (re-upload always failed).
+        older = list(reversed(await client.get_messages(source, limit=RECOVER_POSTS * 10, max_id=last_id + 1)))
+        old_units = [u for u in group_units(older)[0] if u.messages][-RECOVER_POSTS:]
+        found = [u for u in old_units if exceeds_upload_limit(u, max_parts)]
+        for u in found:
+            u.checkpoint = last_id  # never move the checkpoint backwards
+        result.recovered = len(found)
+        units = found + units
     if not units:
         return result
 
@@ -449,8 +535,23 @@ async def sync_channel(
                 )
             )
             result.relayed += len(unit.messages)
+            return
         except errors.RPCError:
-            result.dropped += len(unit.messages)  # protected source: impossible to copy, move on
+            pass  # protected source (no forwarding)
+        if not shrinkable(unit, max_parts):
+            result.dropped += len(unit.messages)  # not a video: impossible to copy, move on
+            return
+        limit_bytes = max_parts * CHUNK_SIZE
+        await downloader.prepare(unit)
+        for i, msg in enumerate(unit.messages):
+            path = unit.files[i]
+            if path and os.path.getsize(path) > limit_bytes:
+                attr = video_attr(msg.media.document)
+                new_path = await shrink_video(path, unit.workdir, float(attr.duration or 0), limit_bytes)
+                os.remove(path)
+                unit.files[i] = new_path
+        await sender.send(target, unit)
+        result.shrunk += len(unit.messages)
 
     async def producer() -> None:
         for unit in units:
@@ -500,6 +601,8 @@ async def run(cfg: Config) -> int:
     failed = 0
     relayed = 0
     dropped = 0
+    shrunk = 0
+    recovered = 0
     last_error = ""
     try:
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as http:
@@ -529,12 +632,22 @@ async def run(cfg: Config) -> int:
                 for source_id, target_id in pairs:
                     try:
                         res = await sync_channel(
-                            client, fast, state, workdir, source_id, target_id, checkpoints.get(str(source_id)), max_parts
+                            client,
+                            fast,
+                            state,
+                            workdir,
+                            source_id,
+                            target_id,
+                            checkpoints.get(str(source_id)),
+                            max_parts,
+                            cfg.recover,
                         )
                     except Exception as e:  # noqa: BLE001 — nothing about it is printed
                         res = ChannelResult(error=type(e).__name__)
                     relayed += res.relayed
                     dropped += res.dropped
+                    shrunk += res.shrunk
+                    recovered += res.recovered
                     if res.error:
                         failed += 1
                         last_error = res.error
@@ -542,8 +655,8 @@ async def run(cfg: Config) -> int:
                 await client.disconnect()
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    if relayed or dropped:
-        report(f"oversize: relayed={relayed} skipped={dropped}")
+    if relayed or dropped or shrunk or recovered:
+        report(f"oversize: recovered={recovered} relayed={relayed} shrunk={shrunk} skipped={dropped}")
     if failed:
         report(f"stage=channels failed={failed}/{len(pairs)} error={last_error}")
     return 1 if failed else 0
