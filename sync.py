@@ -26,12 +26,17 @@ from dataclasses import dataclass, field
 
 import httpx
 import uvloop
-from telethon import TelegramClient, utils
+from telethon import TelegramClient, errors, utils
 from telethon.sessions import StringSession
 from telethon.tl import types
-from telethon.tl.functions.messages import SendMediaRequest, SendMultiMediaRequest, UploadMediaRequest
+from telethon.tl.functions.messages import (
+    ForwardMessagesRequest,
+    SendMediaRequest,
+    SendMultiMediaRequest,
+    UploadMediaRequest,
+)
 
-from fast_telethon import FastTelethon, flood_retry
+from fast_telethon import CHUNK_SIZE, FastTelethon, flood_retry
 
 # Third-party loggers/warnings may include identifiers — silence them all.
 logging.disable(logging.CRITICAL)
@@ -40,6 +45,9 @@ warnings.simplefilter("ignore")
 QUEUE_SIZE = 2
 INITIAL_POSTS = 5
 HTTP_TIMEOUT = 30.0
+# Telegram upload limit in 512 KB parts: 2 GB (4000) normally, 4 GB (8000) with Premium.
+MAX_PARTS = 4000
+MAX_PARTS_PREMIUM = 8000
 
 
 _OUT = sys.stdout
@@ -202,6 +210,7 @@ class Unit:
     files: list[str | None] = field(default_factory=list)
     thumbs: list[str | None] = field(default_factory=list)
     workdir: str | None = None  # per-unit random temp dir, removed as a whole
+    oversize: bool = False  # a file exceeds the account's upload limit — relayed without re-upload
 
 
 def is_supported(msg: types.Message) -> bool:
@@ -262,6 +271,16 @@ async def fetch_new(client: TelegramClient, source: types.TypeInputPeer, last_id
 
 def document_size(doc: types.Document) -> int:
     return int(doc.size or 0)
+
+
+def exceeds_upload_limit(unit: Unit, max_parts: int) -> bool:
+    """True when any document is too big to re-upload (Telegram answers FILE_PARTS_INVALID)."""
+    for msg in unit.messages:
+        media = msg.media
+        if isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document):
+            if -(-document_size(media.document) // CHUNK_SIZE) > max_parts:
+                return True
+    return False
 
 
 def streaming_attributes(attrs: list[types.TypeDocumentAttribute]) -> list[types.TypeDocumentAttribute]:
@@ -392,6 +411,8 @@ class Sender:
 class ChannelResult:
     synced: int = 0
     skipped: int = 0
+    relayed: int = 0  # too big to re-upload → forwarded without author
+    dropped: int = 0  # too big and the source forbids forwarding → skipped
     error: str | None = None
 
 
@@ -403,6 +424,7 @@ async def sync_channel(
     source_id: int,
     target_id: Target,
     last_id: int | None,
+    max_parts: int = MAX_PARTS,
 ) -> ChannelResult:
     result = ChannelResult()
     source = await client.get_input_entity(source_id)
@@ -416,8 +438,26 @@ async def sync_channel(
     sender = Sender(client, fast)
     queue: asyncio.Queue[Unit | None] = asyncio.Queue(maxsize=QUEUE_SIZE)
 
+    async def relay(unit: Unit) -> None:
+        """Oversized post: copy server-side (no download/upload, no "forwarded from" header)."""
+        try:
+            await flood_retry(
+                lambda: client(
+                    ForwardMessagesRequest(
+                        from_peer=source, id=[m.id for m in unit.messages], to_peer=target, drop_author=True
+                    )
+                )
+            )
+            result.relayed += len(unit.messages)
+        except errors.RPCError:
+            result.dropped += len(unit.messages)  # protected source: impossible to copy, move on
+
     async def producer() -> None:
         for unit in units:
+            if exceeds_upload_limit(unit, max_parts):
+                unit.oversize = True
+                await queue.put(unit)
+                continue
             try:
                 await downloader.prepare(unit)
             except BaseException:
@@ -429,9 +469,14 @@ async def sync_channel(
     async def consumer() -> None:
         while (unit := await queue.get()) is not None:
             try:
-                if unit.messages:
-                    await sender.send(target, unit)
-                    result.synced += len(unit.messages)
+                if unit.oversize:
+                    await relay(unit)
+                elif unit.messages:
+                    try:
+                        await sender.send(target, unit)
+                        result.synced += len(unit.messages)
+                    except errors.FilePartsInvalidError:
+                        await relay(unit)
             finally:
                 cleanup(unit)  # temp files leave the disk right after sending
             await state.save(source_id, unit.checkpoint)
@@ -453,6 +498,8 @@ async def sync_channel(
 async def run(cfg: Config) -> int:
     workdir = tempfile.mkdtemp(prefix="sync-")
     failed = 0
+    relayed = 0
+    dropped = 0
     last_error = ""
     try:
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as http:
@@ -475,15 +522,19 @@ async def run(cfg: Config) -> int:
                 # Fill the entity cache so bare -100... IDs resolve ("me" resolves to Saved Messages).
                 await client.get_dialogs()
                 fast = FastTelethon(client)
+                me = await client.get_me()
+                max_parts = MAX_PARTS_PREMIUM if getattr(me, "premium", False) else MAX_PARTS
 
                 stage("channels")
                 for source_id, target_id in pairs:
                     try:
                         res = await sync_channel(
-                            client, fast, state, workdir, source_id, target_id, checkpoints.get(str(source_id))
+                            client, fast, state, workdir, source_id, target_id, checkpoints.get(str(source_id)), max_parts
                         )
                     except Exception as e:  # noqa: BLE001 — nothing about it is printed
                         res = ChannelResult(error=type(e).__name__)
+                    relayed += res.relayed
+                    dropped += res.dropped
                     if res.error:
                         failed += 1
                         last_error = res.error
@@ -491,6 +542,8 @@ async def run(cfg: Config) -> int:
                 await client.disconnect()
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+    if relayed or dropped:
+        report(f"oversize: relayed={relayed} skipped={dropped}")
     if failed:
         report(f"stage=channels failed={failed}/{len(pairs)} error={last_error}")
     return 1 if failed else 0
