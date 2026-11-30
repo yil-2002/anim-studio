@@ -67,7 +67,39 @@ def silence() -> None:
 
 
 class ConfigError(Exception):
-    pass
+    """``str(e)`` is a fixed, anonymous reason code — safe to print."""
+
+
+# Fixed stage names only — reported on failure so the cause is visible without identifiers.
+_stage = "config"
+
+
+def stage(name: str) -> None:
+    global _stage
+    _stage = name
+
+
+def describe_error(exc: BaseException) -> str:
+    """Anonymous summary: stage + exception class (+ HTTP status / config reason). Never messages or IDs."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    detail = type(exc).__name__
+    if isinstance(exc, httpx.HTTPStatusError):
+        detail += f" {exc.response.status_code}"
+    elif isinstance(exc, ConfigError):
+        detail += f" {exc}"
+    return f"stage={_stage} error={detail}"
+
+
+def normalize_worker_url(raw: str) -> str:
+    """Trim quotes/spaces, add ``https://`` when the scheme is missing, drop trailing slashes."""
+    value = raw.strip().strip("'\"").strip()
+    if "://" not in value:
+        value = "https://" + value.lstrip("/")
+    parsed = httpx.URL(value)
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        raise ConfigError("worker_url_invalid")
+    return value.rstrip("/")
 
 
 # --------------------------------------------------------------------------- config
@@ -101,23 +133,23 @@ class Config:
 def load_config() -> Config:
     missing = [k for k in ("TG_API_ID", "TG_API_HASH", "TG_SESSION", "WORKER_URL", "INTERNAL_API_SECRET") if not os.environ.get(k)]
     if missing:
-        raise ConfigError(f"missing env: {', '.join(missing)}")
+        raise ConfigError("missing_env:" + ",".join(missing))
     pairs: list[Pair] = []
     if os.environ.get("SYNC_MAP", "").strip():
         try:
             pairs = parse_pairs(json.loads(os.environ["SYNC_MAP"]))
         except (ValueError, TypeError, KeyError) as e:
-            raise ConfigError("SYNC_MAP must be a JSON list of {source, target}") from e
+            raise ConfigError("sync_map_invalid") from e
     try:
         api_id = int(os.environ["TG_API_ID"])
     except ValueError as e:
-        raise ConfigError("TG_API_ID must be an integer") from e
+        raise ConfigError("tg_api_id_not_int") from e
     return Config(
         api_id=api_id,
         api_hash=os.environ["TG_API_HASH"],
         session=os.environ["TG_SESSION"],
         pairs=pairs,
-        worker_url=os.environ["WORKER_URL"].rstrip("/"),
+        worker_url=normalize_worker_url(os.environ["WORKER_URL"]),
         secret=os.environ["INTERNAL_API_SECRET"],
     )
 
@@ -421,23 +453,28 @@ async def sync_channel(
 async def run(cfg: Config) -> int:
     workdir = tempfile.mkdtemp(prefix="sync-")
     failed = 0
+    last_error = ""
     try:
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as http:
             state = StateApi(http, cfg.worker_url, cfg.secret)
+            stage("state_load")
             checkpoints, remote_pairs = await state.load()
             pairs = remote_pairs or cfg.pairs
             if not pairs:
-                raise ConfigError("no channels configured (use /channels in the bot or SYNC_MAP)")
+                raise ConfigError("no_channels")
 
+            stage("telegram_connect")
             client = TelegramClient(StringSession(cfg.session), cfg.api_id, cfg.api_hash)
             await client.connect()
             try:
                 if not await client.is_user_authorized():
-                    raise ConfigError("TG_SESSION is not authorized")
+                    raise ConfigError("session_not_authorized")
                 # Fill the entity cache so bare -100... IDs resolve ("me" resolves to Saved Messages).
+                stage("get_dialogs")
                 await client.get_dialogs()
                 fast = FastTelethon(client)
 
+                stage("channels")
                 for source_id, target_id in pairs:
                     try:
                         res = await sync_channel(
@@ -447,10 +484,13 @@ async def run(cfg: Config) -> int:
                         res = ChannelResult(error=type(e).__name__)
                     if res.error:
                         failed += 1
+                        last_error = res.error
             finally:
                 await client.disconnect()
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+    if failed:
+        report(f"stage=channels failed={failed}/{len(pairs)} error={last_error}")
     return 1 if failed else 0
 
 
@@ -460,8 +500,9 @@ def main() -> int:
     code = 1
     try:
         code = uvloop.run(run(load_config()))
-    except BaseException:  # noqa: BLE001 — never print errors/tracebacks (they may contain identifiers)
+    except BaseException as e:  # noqa: BLE001 — never print messages/tracebacks (they may contain identifiers)
         code = 1
+        report(describe_error(e))
     report("Job finished: OK" if code == 0 else "Job finished: ERR")
     return code
 
