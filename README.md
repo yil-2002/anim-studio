@@ -12,6 +12,12 @@ are re-sent as new messages in their original order.
    uploading — a bounded queue of 2 keeps disk usage low. Temp files (random names)
    are deleted right after each send.
 3. After every post/album it stores the new checkpoint (`POST /internal/sync/state`).
+4. Files over 10 MB use several connections; if that fails it falls back to one.
+5. Network errors, timeouts and FloodWait are retried. A post that still fails is put on a
+   retry list (3 runs) and the job goes on; three failures in a row stop that channel.
+6. Counters only (done/total/speed) are sent to `POST /internal/sync/progress`, never to the log.
+
+Tests: `python -m unittest discover -s tests`
 
 Runs every 6 hours, on `repository_dispatch` (`tg_sync`) and manually.
 

@@ -32,11 +32,14 @@ from telethon.tl import types
 from telethon.tl.functions.messages import (
     ForwardMessagesRequest,
     SendMediaRequest,
+    SendMessageRequest,
     SendMultiMediaRequest,
     UploadMediaRequest,
 )
 
-from fast_telethon import CHUNK_SIZE, FastTelethon, flood_retry
+from fast_telethon import CHUNK_SIZE, FastTelethon, SenderPool
+from progress import Progress
+from retry import FATAL, hooks, retry_call
 
 # Third-party loggers/warnings may include identifiers — silence them all.
 logging.disable(logging.CRITICAL)
@@ -51,6 +54,15 @@ MAX_PARTS_PREMIUM = 8000
 # One-off recovery (workflow input): re-check this many latest already-checkpointed posts for oversized videos.
 RECOVER_POSTS = 10
 AUDIO_KBPS = 128
+# This many posts failing in a row means something is broken: stop the channel, keep the checkpoint.
+MAX_CONSECUTIVE_FAILURES = 3
+CLIENT_OPTIONS = {
+    "connection_retries": 10,
+    "retry_delay": 3,
+    "auto_reconnect": True,
+    "raise_last_call_error": True,  # surface the real RPC error, so it can be retried by class
+    "flood_sleep_threshold": 0,  # every FloodWait reaches retry_call, so it can be shown in /status
+}
 
 
 _OUT = sys.stdout
@@ -175,6 +187,8 @@ class StateApi:
         self.http = http
         self.url = f"{base}/internal/sync/state"
         self.headers = {"Authorization": f"Bearer {secret}"}
+        self.keeps_failed = False  # the Worker can store a retry list
+        self.failed: dict[str, list[int]] = {}
 
     async def load(self) -> tuple[dict[str, int], list[Pair]]:
         """Returns (checkpoints, channel pairs configured via the bot's /channels menu)."""
@@ -183,6 +197,9 @@ class StateApi:
         data = res.json()
         if not isinstance(data, dict):
             return {}, []
+        self.keeps_failed = "failed" in res.headers.get("x-sync-features", "")
+        failed = data.get("failed")
+        self.failed = {str(k): sorted(int(i) for i in v) for k, v in failed.items()} if isinstance(failed, dict) else {}
         ids = data.get("last_message_id")
         checkpoints = {str(k): int(v) for k, v in ids.items() if isinstance(v, int)} if isinstance(ids, dict) else {}
         try:
@@ -191,14 +208,18 @@ class StateApi:
             pairs = []
         return checkpoints, pairs
 
-    async def save(self, source: int, last_id: int) -> None:
-        for attempt in range(3):
+    async def save(self, source: int, last_id: int, add: list[int] | None = None, remove: list[int] | None = None) -> None:
+        body: dict = {"last_message_id": {str(source): last_id}}
+        change = {key: ids for key, ids in (("add", add), ("remove", remove)) if ids}
+        if change and self.keeps_failed:
+            body["failed"] = {str(source): change}
+        for attempt in range(5):
             try:
-                res = await self.http.post(self.url, headers=self.headers, json={"last_message_id": {str(source): last_id}})
+                res = await self.http.post(self.url, headers=self.headers, json=body)
                 res.raise_for_status()
                 return
             except httpx.HTTPError:
-                if attempt == 2:
+                if attempt == 4:
                     raise
                 await asyncio.sleep(2 * (attempt + 1))
 
@@ -216,6 +237,8 @@ class Unit:
     thumbs: list[str | None] = field(default_factory=list)
     workdir: str | None = None  # per-unit random temp dir, removed as a whole
     oversize: bool = False  # a file exceeds the account's upload limit — relayed without re-upload
+    retry: bool = False  # failed in an earlier run, tried again before new posts
+    error: str | None = None  # could not be downloaded
 
 
 def is_supported(msg: types.Message) -> bool:
@@ -385,7 +408,7 @@ class Downloader:
         for msg in unit.messages:
             media = msg.media
             if isinstance(media, types.MessageMediaPhoto):
-                path = await flood_retry(lambda: self.client.download_media(msg, file=self._path(unit)))
+                path = await retry_call(lambda: self.client.download_media(msg, file=self._path(unit)))
                 unit.files.append(path)
                 unit.thumbs.append(None)
             elif isinstance(media, types.MessageMediaDocument):
@@ -393,7 +416,7 @@ class Downloader:
                 unit.files.append(await self.fast.download(doc, self._path(unit), document_size(doc)))
                 thumb = None
                 if doc.thumbs and not is_plain_file(doc.attributes):
-                    thumb = await flood_retry(lambda: self.client.download_media(msg, file=self._path(unit), thumb=-1))
+                    thumb = await retry_call(lambda: self.client.download_media(msg, file=self._path(unit), thumb=-1))
                 unit.thumbs.append(thumb)
             else:
                 unit.files.append(None)
@@ -422,7 +445,7 @@ class Sender:
         if is_photo:
             return types.InputMediaUploadedPhoto(file=uploaded, spoiler=bool(media.spoiler))
         doc = media.document
-        thumb_file = await flood_retry(lambda: self.client.upload_file(thumb, file_name="thumb.jpg")) if thumb else None
+        thumb_file = await retry_call(lambda: self.client.upload_file(thumb, file_name="thumb.jpg")) if thumb else None
         attrs = list(doc.attributes)
         transcoded = path.endswith(".mp4") and video_attr(doc) is not None
         if transcoded:  # new resolution — let Telegram read w/h from the file; keep duration
@@ -442,40 +465,48 @@ class Sender:
             nosound_video=bool(getattr(media, "nosound", False)) or None,
         )
 
-    async def send(self, target: types.TypeInputPeer, unit: Unit) -> None:
+    async def _build(self, target: types.TypeInputPeer, unit: Unit):
+        """Upload everything and return the one request that publishes the post."""
         msgs = unit.messages
         if len(msgs) == 1 and unit.files[0] is None:
             msg = msgs[0]
-            await flood_retry(
-                lambda: self.client.send_message(
-                    target,
-                    msg.message,
-                    formatting_entities=msg.entities,
-                    link_preview=isinstance(msg.media, types.MessageMediaWebPage),
-                )
+            return SendMessageRequest(
+                peer=target,
+                message=msg.message,
+                entities=msg.entities,
+                no_webpage=not isinstance(msg.media, types.MessageMediaWebPage),
             )
-            return
 
         if len(msgs) == 1:
             msg = msgs[0]
             media = await self._input_media(msg, unit.files[0], unit.thumbs[0])
-            await flood_retry(
-                lambda: self.client(SendMediaRequest(peer=target, media=media, message=msg.message or "", entities=msg.entities))
-            )
-            return
+            return SendMediaRequest(peer=target, media=media, message=msg.message or "", entities=msg.entities)
 
         # Album: upload each item, convert to a reusable InputMedia, then send in one request.
         items: list[types.InputSingleMedia] = []
         for msg, path, thumb in zip(msgs, unit.files, unit.thumbs):
             uploaded = await self._input_media(msg, path, thumb)
-            stored = await flood_retry(lambda: self.client(UploadMediaRequest(peer=target, media=uploaded)))
+            stored = await retry_call(lambda: self.client(UploadMediaRequest(peer=target, media=uploaded)))
             input_media = utils.get_input_media(stored)
             if isinstance(input_media, types.InputMediaDocument) and isinstance(uploaded, types.InputMediaUploadedDocument):
                 input_media.spoiler = uploaded.spoiler
             items.append(
                 types.InputSingleMedia(media=input_media, message=msg.message or "", entities=msg.entities)
             )
-        await flood_retry(lambda: self.client(SendMultiMediaRequest(peer=target, multi_media=items)))
+        return SendMultiMediaRequest(peer=target, multi_media=items)
+
+    async def publish(self, request) -> None:
+        """Retries reuse the same request (same ``random_id``), so Telegram rejects a second copy."""
+        try:
+            await retry_call(lambda: self.client(request))
+        except errors.RandomIdDuplicateError:
+            pass  # an earlier attempt did arrive
+
+    async def send(self, target: types.TypeInputPeer, unit: Unit) -> None:
+        try:
+            await self.publish(await self._build(target, unit))
+        except errors.FilePartMissingError:  # nothing was published: upload again once
+            await self.publish(await self._build(target, unit))
 
 
 # --------------------------------------------------------------------------- pipeline
@@ -489,7 +520,24 @@ class ChannelResult:
     dropped: int = 0  # too big, not a video, and the source forbids forwarding → skipped
     shrunk: int = 0  # too big video re-encoded below the limit
     recovered: int = 0  # oversized posts found again by the one-off recovery scan
+    failed: int = 0  # posts that still failed after every retry
     error: str | None = None
+
+
+async def failed_units(client: TelegramClient, source, state: StateApi, source_id: int, last_id: int) -> list[Unit]:
+    """Posts that failed in earlier runs, fetched again (deleted ones leave the list)."""
+    ids = state.failed.get(str(source_id)) or []
+    if not ids:
+        return []
+    found = await retry_call(lambda: client.get_messages(source, ids=ids))
+    units = [u for u in group_units([m for m in found if m is not None])[0] if u.messages]
+    gone = sorted(set(ids) - {m.id for u in units for m in u.messages})  # deleted or uncopyable
+    if gone:
+        await state.save(source_id, last_id, remove=gone)
+    for unit in units:
+        unit.retry = True
+        unit.checkpoint = last_id  # never move the checkpoint backwards
+    return units
 
 
 async def sync_channel(
@@ -502,21 +550,27 @@ async def sync_channel(
     last_id: int | None,
     max_parts: int = MAX_PARTS,
     recover: bool = False,
+    progress: Progress | None = None,
 ) -> ChannelResult:
+    progress = progress or Progress()
     result = ChannelResult()
-    source = await client.get_input_entity(source_id)
-    target = await client.get_input_entity(target_id)
-    messages = await fetch_new(client, source, last_id)
+    source = await retry_call(lambda: client.get_input_entity(source_id))
+    target = await retry_call(lambda: client.get_input_entity(target_id))
+    messages = await retry_call(lambda: fetch_new(client, source, last_id))
     units, result.skipped = group_units(messages)
     if recover and last_id is not None:
         # Oversized posts dropped by earlier runs: they were never sent (re-upload always failed).
-        older = list(reversed(await client.get_messages(source, limit=RECOVER_POSTS * 10, max_id=last_id + 1)))
+        older = list(reversed(await retry_call(lambda: client.get_messages(source, limit=RECOVER_POSTS * 10, max_id=last_id + 1))))
         old_units = [u for u in group_units(older)[0] if u.messages][-RECOVER_POSTS:]
         found = [u for u in old_units if exceeds_upload_limit(u, max_parts)]
         for u in found:
             u.checkpoint = last_id  # never move the checkpoint backwards
         result.recovered = len(found)
         units = found + units
+    if last_id is not None:
+        units = await failed_units(client, source, state, source_id, last_id) + units
+    progress.total = sum(1 for u in units if u.messages)
+    await progress.send(force=True)
     if not units:
         return result
 
@@ -524,25 +578,38 @@ async def sync_channel(
     sender = Sender(client, fast)
     queue: asyncio.Queue[Unit | None] = asyncio.Queue(maxsize=QUEUE_SIZE)
 
+    async def prepare(unit: Unit) -> None:
+        """Download with retries; each attempt starts from an empty temp dir."""
+
+        async def attempt() -> None:
+            cleanup(unit)
+            unit.files, unit.thumbs = [], []
+            try:
+                await downloader.prepare(unit)
+            except errors.FileReferenceExpiredError:
+                fresh = await client.get_messages(source, ids=[m.id for m in unit.messages])
+                if any(m is None for m in fresh):
+                    raise
+                unit.messages = list(fresh)
+                raise ConnectionError("file reference refreshed") from None
+
+        await retry_call(attempt, attempts=3)
+
     async def relay(unit: Unit) -> None:
         """Oversized post: copy server-side (no download/upload, no "forwarded from" header)."""
         try:
-            await flood_retry(
-                lambda: client(
-                    ForwardMessagesRequest(
-                        from_peer=source, id=[m.id for m in unit.messages], to_peer=target, drop_author=True
-                    )
-                )
+            await sender.publish(
+                ForwardMessagesRequest(from_peer=source, id=[m.id for m in unit.messages], to_peer=target, drop_author=True)
             )
             result.relayed += len(unit.messages)
             return
-        except errors.RPCError:
+        except (errors.BadRequestError, errors.ForbiddenError):
             pass  # protected source (no forwarding)
         if not shrinkable(unit, max_parts):
             result.dropped += len(unit.messages)  # not a video: impossible to copy, move on
             return
         limit_bytes = max_parts * CHUNK_SIZE
-        await downloader.prepare(unit)
+        await prepare(unit)
         for i, msg in enumerate(unit.messages):
             path = unit.files[i]
             if path and os.path.getsize(path) > limit_bytes:
@@ -560,7 +627,13 @@ async def sync_channel(
                 await queue.put(unit)
                 continue
             try:
-                await downloader.prepare(unit)
+                await prepare(unit)
+            except FATAL:
+                cleanup(unit)
+                raise
+            except Exception as e:  # noqa: BLE001 — this post only
+                cleanup(unit)
+                unit.error = type(e).__name__
             except BaseException:
                 cleanup(unit)
                 raise
@@ -568,19 +641,45 @@ async def sync_channel(
         await queue.put(None)
 
     async def consumer() -> None:
+        in_a_row = 0
+        checkpoint = last_id or 0
         while (unit := await queue.get()) is not None:
+            error = unit.error
             try:
-                if unit.oversize:
+                if error is None and unit.oversize:
                     await relay(unit)
-                elif unit.messages:
+                elif error is None and unit.messages:
                     try:
                         await sender.send(target, unit)
                         result.synced += len(unit.messages)
                     except errors.FilePartsInvalidError:
                         await relay(unit)
+            except FATAL:
+                raise
+            except Exception as e:  # noqa: BLE001 — recorded, then the next post
+                error = type(e).__name__
             finally:
                 cleanup(unit)  # temp files leave the disk right after sending
-            await state.save(source_id, unit.checkpoint)
+
+            ids = [m.id for m in unit.messages]
+            if error is None:
+                if ids:
+                    progress.done += 1
+                    in_a_row = 0
+                checkpoint = max(checkpoint, unit.checkpoint)
+                await state.save(source_id, checkpoint, remove=ids if unit.retry else None)
+            else:
+                result.failed += 1
+                progress.failed += 1
+                if not state.keeps_failed:
+                    raise RuntimeError(error)  # nowhere to remember it: stop here, resume next run
+                checkpoint = max(checkpoint, unit.checkpoint)
+                await state.save(source_id, checkpoint, add=ids)
+                if not unit.retry:
+                    in_a_row += 1
+                    if in_a_row >= MAX_CONSECUTIVE_FAILURES:
+                        raise RuntimeError(error)
+            await progress.send()
 
     try:
         async with asyncio.TaskGroup() as tg:
@@ -599,67 +698,89 @@ async def sync_channel(
 async def run(cfg: Config) -> int:
     workdir = tempfile.mkdtemp(prefix="sync-")
     failed = 0
+    failed_posts = 0
     relayed = 0
     dropped = 0
     shrunk = 0
     recovered = 0
     last_error = ""
+    pairs: list[Pair] = []
     try:
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as http:
             state = StateApi(http, cfg.worker_url, cfg.secret)
-            stage("state_load")
-            checkpoints, remote_pairs = await state.load()
-            pairs = remote_pairs or cfg.pairs
-
-            stage("telegram_connect")
-            client = TelegramClient(StringSession(cfg.session), cfg.api_id, cfg.api_hash)
-            await client.connect()
+            progress = Progress(http, cfg.worker_url, cfg.secret)
             try:
-                if not await client.is_user_authorized():
-                    raise ConfigError("session_not_authorized")
-                if not pairs:
-                    # Nothing to do is not a failure; the session/secrets were still verified above.
-                    report("No channels configured (add a pair via the bot menu) — session OK, nothing to sync")
-                    return 0
-                stage("get_dialogs")
-                # Fill the entity cache so bare -100... IDs resolve ("me" resolves to Saved Messages).
-                await client.get_dialogs()
-                fast = FastTelethon(client)
-                me = await client.get_me()
-                max_parts = MAX_PARTS_PREMIUM if getattr(me, "premium", False) else MAX_PARTS
+                stage("state_load")
+                checkpoints, remote_pairs = await state.load()
+                pairs = remote_pairs or cfg.pairs
 
-                stage("channels")
-                for source_id, target_id in pairs:
-                    try:
-                        res = await sync_channel(
-                            client,
-                            fast,
-                            state,
-                            workdir,
-                            source_id,
-                            target_id,
-                            checkpoints.get(str(source_id)),
-                            max_parts,
-                            cfg.recover,
-                        )
-                    except Exception as e:  # noqa: BLE001 — nothing about it is printed
-                        res = ChannelResult(error=type(e).__name__)
-                    relayed += res.relayed
-                    dropped += res.dropped
-                    shrunk += res.shrunk
-                    recovered += res.recovered
-                    if res.error:
-                        failed += 1
-                        last_error = res.error
-            finally:
-                await client.disconnect()
+                stage("telegram_connect")
+                await progress.begin()
+                client = TelegramClient(StringSession(cfg.session), cfg.api_id, cfg.api_hash, **CLIENT_OPTIONS)
+                await client.connect()
+                pool = SenderPool(client)
+
+                async def reconnect() -> None:
+                    if not client.is_connected():
+                        await client.connect()
+
+                hooks.flood, hooks.reconnect = progress.flood, reconnect
+                try:
+                    if not await client.is_user_authorized():
+                        raise ConfigError("session_not_authorized")
+                    if not pairs:
+                        # Nothing to do is not a failure; the session/secrets were still verified above.
+                        report("No channels configured (add a pair via the bot menu) — session OK, nothing to sync")
+                        await progress.finish("done")
+                        return 0
+                    stage("get_dialogs")
+                    # Fill the entity cache so bare -100... IDs resolve ("me" resolves to Saved Messages).
+                    await retry_call(client.get_dialogs)
+                    fast = FastTelethon(client, on_bytes=progress.add_bytes, pool=pool)
+                    me = await retry_call(client.get_me)
+                    max_parts = MAX_PARTS_PREMIUM if getattr(me, "premium", False) else MAX_PARTS
+
+                    stage("channels")
+                    for index, (source_id, target_id) in enumerate(pairs, 1):
+                        progress.start_pair(index, len(pairs))
+                        try:
+                            res = await sync_channel(
+                                client,
+                                fast,
+                                state,
+                                workdir,
+                                source_id,
+                                target_id,
+                                checkpoints.get(str(source_id)),
+                                max_parts,
+                                cfg.recover,
+                                progress,
+                            )
+                        except Exception as e:  # noqa: BLE001 — nothing about it is printed
+                            res = ChannelResult(error=type(e).__name__)
+                        relayed += res.relayed
+                        dropped += res.dropped
+                        shrunk += res.shrunk
+                        recovered += res.recovered
+                        failed_posts += res.failed
+                        if res.error:
+                            failed += 1
+                            last_error = res.error
+                finally:
+                    hooks.flood = hooks.reconnect = None
+                    await pool.close()
+                    await client.disconnect()
+            except BaseException as e:
+                await progress.finish("error", describe_error(e))
+                raise
+            await progress.finish("error" if failed else "done", f"error={last_error}" if failed else None)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     if relayed or dropped or shrunk or recovered:
         report(f"oversize: recovered={recovered} relayed={relayed} shrunk={shrunk} skipped={dropped}")
     if failed:
         report(f"stage=channels failed={failed}/{len(pairs)} error={last_error}")
-    return 1 if failed else 0
+    return 1 if failed or failed_posts else 0
 
 
 def main() -> int:
