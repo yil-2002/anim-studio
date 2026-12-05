@@ -56,6 +56,8 @@ RECOVER_POSTS = 10
 AUDIO_KBPS = 128
 # This many posts failing in a row means something is broken: stop the channel, keep the checkpoint.
 MAX_CONSECUTIVE_FAILURES = 3
+# Telegram refuses to re-publish this media from an upload: copy it another way.
+MEDIA_REJECTED = (errors.MediaEmptyError, errors.MediaInvalidError)
 CLIENT_OPTIONS = {
     "connection_retries": 10,
     "retry_delay": 3,
@@ -433,6 +435,25 @@ def cleanup(unit: Unit) -> None:
 # --------------------------------------------------------------------------- sending
 
 
+def media_kind(msg: types.Message) -> str:
+    """Generic type name for private diagnostics — never anything from the post itself."""
+    media = msg.media
+    if isinstance(media, types.MessageMediaPhoto):
+        return "photo"
+    if not isinstance(media, types.MessageMediaDocument):
+        return "text"
+    attrs = media.document.attributes
+    for cls, name in (
+        (types.DocumentAttributeSticker, "sticker"),
+        (types.DocumentAttributeAnimated, "gif"),
+        (types.DocumentAttributeVideo, "video"),
+        (types.DocumentAttributeAudio, "audio"),
+    ):
+        if any(isinstance(a, cls) for a in attrs):
+            return name
+    return "file"
+
+
 class Sender:
     def __init__(self, client: TelegramClient, fast: FastTelethon) -> None:
         self.client = client
@@ -482,6 +503,7 @@ class Sender:
             media = await self._input_media(msg, unit.files[0], unit.thumbs[0])
             return SendMediaRequest(peer=target, media=media, message=msg.message or "", entities=msg.entities)
 
+        self.at = "upload_media"
         # Album: upload each item, convert to a reusable InputMedia, then send in one request.
         items: list[types.InputSingleMedia] = []
         for msg, path, thumb in zip(msgs, unit.files, unit.thumbs):
@@ -493,6 +515,7 @@ class Sender:
             items.append(
                 types.InputSingleMedia(media=input_media, message=msg.message or "", entities=msg.entities)
             )
+        self.at = "send_album"
         return SendMultiMediaRequest(peer=target, multi_media=items)
 
     async def publish(self, request) -> None:
@@ -503,6 +526,7 @@ class Sender:
             pass  # an earlier attempt did arrive
 
     async def send(self, target: types.TypeInputPeer, unit: Unit) -> None:
+        self.at = "send_media"  # which request was refused, for diagnostics
         try:
             await self.publish(await self._build(target, unit))
         except errors.FilePartMissingError:  # nothing was published: upload again once
@@ -521,6 +545,8 @@ class ChannelResult:
     shrunk: int = 0  # too big video re-encoded below the limit
     recovered: int = 0  # oversized posts found again by the one-off recovery scan
     failed: int = 0  # posts that still failed after every retry
+    fallback: int = 0  # media refused on re-upload, copied another way
+    rejected: int = 0  # single items Telegram refuses in every way (their text is still sent)
     error: str | None = None
 
 
@@ -569,7 +595,7 @@ async def sync_channel(
         units = found + units
     if last_id is not None:
         units = await failed_units(client, source, state, source_id, last_id) + units
-    progress.total = sum(1 for u in units if u.messages)
+    progress.total += sum(1 for u in units if u.messages)
     await progress.send(force=True)
     if not units:
         return result
@@ -620,6 +646,46 @@ async def sync_channel(
         await sender.send(target, unit)
         result.shrunk += len(unit.messages)
 
+    async def media_fallback(unit: Unit) -> list[int]:
+        """Telegram refused the re-upload. Returns the IDs still unsent (empty = post complete).
+
+        1. Server-side copy without author: keeps the album whole.
+        2. Protected source: send the items one by one and leave out only the refused ones.
+        """
+        refused_at = sender.at
+        kinds = ",".join(media_kind(m) for m in unit.messages)
+        result.fallback += 1
+        try:
+            await sender.publish(
+                ForwardMessagesRequest(from_peer=source, id=[m.id for m in unit.messages], to_peer=target, drop_author=True)
+            )
+            result.synced += len(unit.messages)
+            progress.note = f"media_rejected at={refused_at} kinds={kinds} fix=copy"
+            return []
+        except (errors.BadRequestError, errors.ForbiddenError):
+            pass
+
+        sent, unsent, refused = 0, [], []
+        for msg, path, thumb in zip(unit.messages, unit.files, unit.thumbs):
+            try:
+                await sender.send(target, Unit(messages=[msg], checkpoint=msg.id, files=[path], thumbs=[thumb]))
+                sent += 1
+            except FATAL:
+                raise
+            except MEDIA_REJECTED:
+                refused.append(msg)
+            except Exception:  # noqa: BLE001 — retried next run, without repeating the sent ones
+                unsent.append(msg.id)
+        progress.note = f"media_rejected at={refused_at} kinds={kinds} fix=split refused={len(refused)}"
+        if not sent:
+            raise errors.MediaEmptyError(request=None)  # nothing got through: keep the whole post
+        for msg in refused:
+            if msg.message:  # the media cannot be copied, but its text must not be lost
+                await sender.publish(SendMessageRequest(peer=target, message=msg.message, entities=msg.entities))
+        result.synced += sent
+        result.rejected += len(refused)
+        return unsent
+
     async def producer() -> None:
         for unit in units:
             if exceeds_upload_limit(unit, max_parts):
@@ -645,6 +711,7 @@ async def sync_channel(
         checkpoint = last_id or 0
         while (unit := await queue.get()) is not None:
             error = unit.error
+            unsent: list[int] = []
             try:
                 if error is None and unit.oversize:
                     await relay(unit)
@@ -654,6 +721,10 @@ async def sync_channel(
                         result.synced += len(unit.messages)
                     except errors.FilePartsInvalidError:
                         await relay(unit)
+                    except MEDIA_REJECTED:
+                        unsent = await media_fallback(unit)
+                        if unsent:
+                            error = "PartialAlbum"
             except FATAL:
                 raise
             except Exception as e:  # noqa: BLE001 — recorded, then the next post
@@ -674,7 +745,8 @@ async def sync_channel(
                 if not state.keeps_failed:
                     raise RuntimeError(error)  # nowhere to remember it: stop here, resume next run
                 checkpoint = max(checkpoint, unit.checkpoint)
-                await state.save(source_id, checkpoint, add=ids)
+                done_ids = [i for i in ids if unsent and i not in unsent]
+                await state.save(source_id, checkpoint, add=unsent or ids, remove=done_ids if unit.retry else None)
                 if not unit.retry:
                     in_a_row += 1
                     if in_a_row >= MAX_CONSECUTIVE_FAILURES:

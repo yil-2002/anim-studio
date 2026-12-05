@@ -28,7 +28,6 @@ class Progress:
         self.note: str | None = None
         self.bytes = 0
         self.started = clock()
-        self.pair_started = clock()
         self._last_sent = float("-inf")
         self._floods = 0
         self._task: asyncio.Task | None = None
@@ -37,9 +36,8 @@ class Progress:
     # ---------------------------------------------------------------- counters
 
     def start_pair(self, index: int, count: int) -> None:
+        """Counters are for the whole run: ``total`` grows as each pair is scanned."""
         self.pair_index, self.pair_total = index, count
-        self.done = self.total = 0
-        self.pair_started = self.clock()
 
     def add_bytes(self, count: int) -> None:
         self.bytes += count
@@ -47,8 +45,9 @@ class Progress:
     def payload(self) -> dict:
         elapsed = max(self.clock() - self.started, 1e-3)
         eta = None
-        if self.done and self.total > self.done:
-            eta = int((self.clock() - self.pair_started) / self.done * (self.total - self.done))
+        handled = self.done + self.failed
+        if self.done and self.total > handled:
+            eta = int(elapsed / handled * (self.total - handled))
         return {
             "state": self.state,
             "done": self.done,
@@ -104,5 +103,5 @@ class Progress:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
-        self.state, self.note, self.flood_wait_sec = state, note, None
+        self.state, self.note, self.flood_wait_sec = state, note or self.note, None
         await self.send(force=True)

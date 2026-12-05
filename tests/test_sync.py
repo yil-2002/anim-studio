@@ -177,6 +177,97 @@ class ChannelTests(NoSleep):
         self.assertIsNotNone(result.error)
 
 
+def photo(i, caption=""):
+    media = types.MessageMediaPhoto(photo=types.Photo(id=i, access_hash=1, file_reference=b"r", date=None, sizes=[], dc_id=2))
+    return types.Message(id=i, peer_id=types.PeerChannel(1), date=None, message=caption, media=media, grouped_id=99)
+
+
+class AlbumClient:
+    """A 3-photo album whose album send is refused; ``bad`` items are refused alone too."""
+
+    def __init__(self, protected=False, bad=(), broken=()):
+        self.protected, self.bad, self.broken = protected, set(bad), set(broken)
+        self.log = []
+
+    async def get_input_entity(self, value):
+        return types.InputPeerSelf()
+
+    def iter_messages(self, source, min_id, reverse):
+        async def generate():
+            for i in (11, 12, 13):
+                yield photo(i, f"caption {i}")
+
+        return generate()
+
+    async def download_media(self, msg, file, **kwargs):
+        with open(file, "wb") as f:
+            f.write(str(msg.id).encode())
+        return file
+
+    async def __call__(self, request):
+        name = type(request).__name__
+        if name == "UploadMediaRequest":
+            return photo(1).media
+        if name == "SendMultiMediaRequest":
+            raise errors.MediaEmptyError(request=None)
+        if name == "ForwardMessagesRequest":
+            if self.protected:
+                raise errors.ChatForwardsRestrictedError(request=None)
+            self.log.append(("copy", request.id))
+        elif name == "SendMediaRequest":
+            post = int(request.message.split()[1])
+            if post in self.bad:
+                raise errors.MediaEmptyError(request=None)
+            if post in self.broken:
+                raise ConnectionError()
+            self.log.append(("media", post))
+        else:
+            self.log.append(("text", request.message))
+
+
+class FakeFast:
+    async def upload(self, path, name="file"):
+        return types.InputFile(id=1, parts=1, name=name, md5_checksum="")
+
+
+class RejectedAlbumTests(NoSleep):
+    async def run_album(self, client, state=None):
+        state = state or FakeState()
+        progress = progress_module.Progress()
+        with tempfile.TemporaryDirectory() as workdir:
+            result = await sync.sync_channel(client, FakeFast(), state, workdir, -100, "me", 10, progress=progress)
+            self.assertEqual(os.listdir(workdir), [])
+        return result, progress, state
+
+    async def test_the_album_is_copied_whole(self):
+        client = AlbumClient()
+        result, progress, state = await self.run_album(client)
+        self.assertEqual(client.log, [("copy", [11, 12, 13])])
+        self.assertEqual((result.synced, result.failed, result.relayed, progress.done), (3, 0, 0, 1))
+        self.assertEqual(state.saved, [(13, None, None)])
+        self.assertEqual(progress.note, "media_rejected at=send_album kinds=photo,photo,photo fix=copy")
+
+    async def test_protected_source_sends_the_rest_and_keeps_the_refused_text(self):
+        client = AlbumClient(protected=True, bad=[12])
+        result, _, state = await self.run_album(client)
+        self.assertEqual(client.log, [("media", 11), ("media", 13), ("text", "caption 12")])
+        self.assertEqual((result.synced, result.rejected, result.failed), (2, 1, 0))
+        self.assertEqual(state.saved, [(13, None, None)])
+
+    async def test_nothing_accepted_keeps_the_whole_post_for_later(self):
+        result, _, state = await self.run_album(AlbumClient(protected=True, bad=[11, 12, 13]))
+        self.assertEqual((result.synced, result.failed), (0, 1))
+        self.assertEqual(state.saved, [(13, [11, 12, 13], None)])
+
+    async def test_a_network_failure_midway_does_not_repeat_sent_items(self):
+        client = AlbumClient(protected=True, broken=[13])
+        client_state = FakeState(failed={})
+        result, _, state = await self.run_album(client, client_state)
+        self.assertEqual(client.log, [("media", 11), ("media", 12)])
+        self.assertEqual(state.saved, [(13, [13], None)])
+        self.assertEqual(result.failed, 1)
+
+
 class ProgressTests(NoSleep):
     def make(self):
         sent = []
@@ -198,6 +289,14 @@ class ProgressTests(NoSleep):
         await progress.send(force=True)
         self.assertEqual((sent[0]["percent"], sent[0]["speed_mbps"], sent[0]["eta_sec"]), (48, 3.0, 10))
         self.assertTrue(all(v is None or isinstance(v, (int, float)) or v == "idle" for v in sent[0].values()))
+
+    async def test_an_empty_later_pair_keeps_the_run_totals(self):
+        progress, _ = self.make()
+        progress.start_pair(1, 2)
+        progress.total, progress.done, progress.failed = 9, 8, 1
+        progress.start_pair(2, 2)
+        payload = progress.payload()
+        self.assertEqual((payload["done"], payload["total"], payload["percent"], payload["eta_sec"]), (8, 9, 88, None))
 
     async def test_bursts_are_throttled_and_flood_is_immediate(self):
         progress, sent = self.make()
